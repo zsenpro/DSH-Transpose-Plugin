@@ -4,7 +4,7 @@
  * the live `.dsh` home is touched.
  */
 
-import { buildHandoff, moveSession, peekSession } from './index.js'
+import { moveSession, peekSession } from './index.js'
 
 const checks = []
 function check(name, condition, detail) {
@@ -81,85 +81,6 @@ async function main() {
   // Order within the source workspace is untouched by the move path.
   check('source order was only filtered, never sorted', alpha.sessionIds.join(',') === beforeAlpha.filter((id) => id !== 's1').join(','))
   check('target order was prepended, not sorted', beta.sessionIds.join(',') === ['s1', ...beforeBeta].join(','))
-
-  // Handoff summary: read events through SessionPersistence, keep the five
-  // agreed sections, and never add a "next steps" section.
-  const handoffEvents = [
-    {
-      type: 'user/message',
-      data: {
-        source: { kind: 'user' },
-        content: [{ type: 'text', text: '帮我修复插件的拖拽问题，并保留同区排序。' }],
-      },
-    },
-    {
-      type: 'user/message',
-      data: {
-        source: { kind: 'skill' },
-        content: [{ type: 'text', text: '这是技能注入，不应进入用户任务。' }],
-      },
-    },
-    {
-      type: 'assistant/message',
-      data: {
-        message: {
-          content: [
-            { type: 'reasoning', text: '内部推理不应写入摘要。' },
-            { type: 'text', text: '决定改为拦截整个工作区区域，并验证通过。' },
-          ],
-        },
-      },
-    },
-    {
-      type: 'tool/call',
-      data: {
-        name: 'edit',
-        arguments: JSON.stringify({ file_path: 'D:\\demo\\client.js' }),
-      },
-    },
-    {
-      type: 'tool/result',
-      data: {
-        message: { isError: true, content: [{ type: 'text', text: '样本错误 build refused' }] },
-        error: { reason: '样本错误 build refused' },
-      },
-    },
-    {
-      type: 'assistant/message',
-      data: {
-        message: { content: [{ type: 'text', text: '已完成改动并通过 16 项离线检查。' }] },
-      },
-    },
-  ]
-  let handoffClosed = false
-  const handoffCtx = {
-    sessionPersistence: {
-      open: async () => ({
-        read: async (offset, length) => ({ events: handoffEvents.slice(offset, offset + length) }),
-        close: async () => {
-          handoffClosed = true
-        },
-      }),
-    },
-  }
-  const handoff = await buildHandoff(handoffCtx, { sessionId: 's1', sourceTitle: '来源对话' })
-  check('handoff reports success', handoff.ok === true && handoff.eventCount === handoffEvents.length, JSON.stringify(handoff).slice(0, 240))
-  const handoffText = handoff.ok === true ? handoff.text : ''
-  check('handoff states it is background, not a new instruction', handoffText.includes('不是用户的新指令'))
-  check('handoff names its source', handoffText.includes('【会话交接】来源：《来源对话》'))
-  check(
-    'handoff keeps the five sections',
-    ['1. 任务与目标', '2. 当前状态', '3. 做了什么、怎么做的', '4. 成果与验证', '5. 遗留问题与风险'].every((title) => handoffText.includes(title)),
-  )
-  check('handoff does not add a next-steps section', !handoffText.includes('6.') && !handoffText.includes('建议下一步'))
-  check('handoff includes human task but not injected skill text', handoffText.includes('帮我修复插件的拖拽问题') && !handoffText.includes('这是技能注入'))
-  check('handoff includes tool work, file path and error', handoffText.includes('edit×1') && handoffText.includes('D:\\demo\\client.js') && handoffText.includes('样本错误 build refused'))
-  check('handoff excludes private reasoning blocks', !handoffText.includes('内部推理不应写入摘要'))
-  check('handoff closes its read handle', handoffClosed)
-  const fallbackTitle = await buildHandoff(handoffCtx, { sessionId: 's1', sourceTitle: '' })
-  check('handoff falls back to the first user message as title', fallbackTitle.ok === true && fallbackTitle.title.startsWith('帮我修复插件的拖拽问题'))
-  const missingHandoffId = await buildHandoff(handoffCtx, {})
-  check('handoff rejects a missing session id', missingHandoffId.ok === false && missingHandoffId.error?.code === 'bad-request')
 
   const failedChecks = checks.filter((entry) => entry.ok !== true)
   console.log(`\n${checks.length - failedChecks.length}/${checks.length} checks passed`)

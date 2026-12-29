@@ -7,7 +7,6 @@ window.__ModuleLoader__.load({
     const SESSION_ROW_PREFIX = 'session:'
     const WORKSPACE_ROW_PREFIX = 'workspace:'
     const OVER_ATTRIBUTE = 'data-yg-mover-over'
-    const HANDOFF_ATTRIBUTE = 'data-yg-mover-handoff'
 
     let hostContext = null
 
@@ -16,21 +15,11 @@ window.__ModuleLoader__.load({
         moving: '正在移动到',
         moved: '已移动到',
         failed: '移动失败',
-        handoffMoving: '正在整理交接摘要',
-        handoffReady: '交接摘要已写入输入框，尚未发送',
-        handoffKept: '输入框已有未发送的草稿，交接内容未写入',
-        handoffBlocked: '当前输入框不可写，交接内容未写入',
-        handoffFailed: '交接失败',
       },
       en: {
         moving: 'Moving to',
         moved: 'Moved to',
         failed: 'Move failed',
-        handoffMoving: 'Preparing handoff summary',
-        handoffReady: 'Handoff summary added to the input; not sent',
-        handoffKept: 'The input already has an unsent draft; handoff was not written',
-        handoffBlocked: 'The input is not writable; handoff was not written',
-        handoffFailed: 'Handoff failed',
       },
     }
 
@@ -51,8 +40,7 @@ window.__ModuleLoader__.load({
     }
 
     const HIGHLIGHT_CSS = `
-[${OVER_ATTRIBUTE}="true"],
-[${HANDOFF_ATTRIBUTE}="true"] {
+[${OVER_ATTRIBUTE}="true"] {
   outline: 2px solid var(--dsw-alias-brand-primary, #4c8dff);
   outline-offset: -2px;
   border-radius: 8px;
@@ -91,17 +79,9 @@ window.__ModuleLoader__.load({
     }
 
     function clearMarkers() {
-      for (const element of document.querySelectorAll(`[${OVER_ATTRIBUTE}="true"], [${HANDOFF_ATTRIBUTE}="true"]`)) {
+      for (const element of document.querySelectorAll(`[${OVER_ATTRIBUTE}="true"]`)) {
         element.removeAttribute(OVER_ATTRIBUTE)
-        element.removeAttribute(HANDOFF_ATTRIBUTE)
       }
-    }
-
-    function findSessionRow(sessionId) {
-      for (const element of document.querySelectorAll('[data-row-key]')) {
-        if (element.getAttribute('data-row-key') === `${SESSION_ROW_PREFIX}${sessionId}`) return element
-      }
-      return null
     }
 
     function groupSectionOf(row) {
@@ -114,67 +94,15 @@ window.__ModuleLoader__.load({
 
     function markOver(over) {
       clearMarkers()
-      if (over === null) return
-      if (over.kind === 'workspace') {
-        const seen = new Set()
-        for (const row of document.querySelectorAll('[data-row-key]')) {
-          if (workspaceIdFromRowKey(row.getAttribute('data-row-key')) !== over.workspaceId) continue
-          const section = groupSectionOf(row)
-          if (seen.has(section)) continue
-          seen.add(section)
-          section.setAttribute(OVER_ATTRIBUTE, 'true')
-        }
-        return
+      if (over === null || over.kind !== 'workspace') return
+      const seen = new Set()
+      for (const row of document.querySelectorAll('[data-row-key]')) {
+        if (workspaceIdFromRowKey(row.getAttribute('data-row-key')) !== over.workspaceId) continue
+        const section = groupSectionOf(row)
+        if (seen.has(section)) continue
+        seen.add(section)
+        section.setAttribute(OVER_ATTRIBUTE, 'true')
       }
-      const row = findSessionRow(over.sessionId)
-      if (row !== null) row.setAttribute(HANDOFF_ATTRIBUTE, 'true')
-      if (over.element instanceof Element && over.element.isConnected && over.element !== row) {
-        over.element.setAttribute(HANDOFF_ATTRIBUTE, 'true')
-      }
-    }
-
-    function mainSessionId() {
-      try {
-        const snapshot = hostContext?.sessions?.list?.getSnapshot?.()
-        const byId = snapshot?.byId
-        if (byId === undefined || byId === null) return null
-        for (const value of Object.values(byId)) {
-          if (value === null || typeof value !== 'object') continue
-          if ((value.retainedBy?.mainView ?? 0) > 0 && typeof value.id === 'string' && value.id !== '') return value.id
-        }
-      } catch {
-        // Leave the handoff target disabled when session state is unavailable.
-      }
-      return null
-    }
-
-    function sourceTitleOf(sessionId) {
-      try {
-        const value = hostContext?.sessions?.list?.getSnapshot?.()?.byId?.[sessionId]
-        if (typeof value?.title === 'string') return value.title.trim()
-        if (typeof value?.displayTitle === 'string') return value.displayTitle.trim()
-      } catch {
-        // The host falls back to the first readable user message.
-      }
-      return ''
-    }
-
-    function handoffUnder(target, current) {
-      const currentId = mainSessionId()
-      if (currentId === null || currentId === current.sessionId) return null
-      const row = target.closest('[data-row-key]')
-      if (row !== null && row.getAttribute('data-row-key') === `${SESSION_ROW_PREFIX}${currentId}`) {
-        return { kind: 'handoff', sessionId: currentId, element: row }
-      }
-      const conversation = target.closest('[data-conversation-session]')
-      if (conversation !== null && conversation.getAttribute('data-conversation-session') === currentId) {
-        return { kind: 'handoff', sessionId: currentId, element: conversation }
-      }
-      const composer = target.closest('[data-composer-session]')
-      if (composer !== null && composer.getAttribute('data-composer-session') === currentId) {
-        return { kind: 'handoff', sessionId: currentId, element: composer }
-      }
-      return null
     }
 
     function workspaceUnder(event, current) {
@@ -259,56 +187,6 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
-      const handoffTo = React.useCallback(async (sessionId, currentId, sourceTitle) => {
-        const labels = text()
-        setNote({ tone: 'idle', message: labels.handoffMoving })
-        try {
-          const response = await fetch(apiUrl('handoff'), {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ sessionId, sourceTitle }),
-          })
-          const payload = await response.json()
-          if (payload === null || payload.ok !== true || typeof payload.text !== 'string') {
-            const detail = payload?.error?.message ?? `HTTP ${response.status}`
-            setNote({ tone: 'error', message: `${labels.handoffFailed}: ${detail}` })
-            return
-          }
-          const conversation = ctx?.get?.('conversation')
-          const ensureDraft = conversation?.input?.requestDraftInitialization
-          if (typeof ensureDraft !== 'function') {
-            setNote({ tone: 'error', message: `${labels.handoffFailed}: ${labels.handoffBlocked}` })
-            return
-          }
-          let binding
-          try {
-            binding = ctx.sessions.binding(currentId)
-          } catch (error) {
-            setNote({ tone: 'error', message: `${labels.handoffFailed}: ${error?.message ?? labels.handoffBlocked}` })
-            return
-          }
-          if (binding === undefined || binding === null) {
-            setNote({ tone: 'error', message: `${labels.handoffFailed}: ${labels.handoffBlocked}` })
-            return
-          }
-          const result = await Promise.resolve(
-            ensureDraft.call(conversation.input, binding, {
-              prompt: payload.text,
-              whenDraftExists: 'append',
-            }),
-          )
-          if (result === 'applied') {
-            setNote({ tone: 'ok', message: labels.handoffReady })
-          } else if (result === 'preserved') {
-            setNote({ tone: 'error', message: labels.handoffKept })
-          } else {
-            setNote({ tone: 'error', message: labels.handoffBlocked })
-          }
-        } catch (error) {
-          setNote({ tone: 'error', message: `${labels.handoffFailed}: ${error?.message ?? String(error)}` })
-        }
-      }, [ctx])
-
       React.useEffect(() => {
         if (ctx === null) return undefined
 
@@ -316,16 +194,6 @@ window.__ModuleLoader__.load({
           dragRef.current = null
           overRef.current = null
           clearMarkers()
-        }
-
-        const targetUnder = (event) => {
-          const current = dragRef.current
-          if (current === null) return null
-          const target = event.target
-          if (!(target instanceof Element)) return null
-          const handoff = handoffUnder(target, current)
-          if (handoff !== null) return handoff
-          return workspaceUnder(event, current)
         }
 
         const onDragStart = (event) => {
@@ -342,12 +210,13 @@ window.__ModuleLoader__.load({
           dragRef.current = {
             sessionId,
             sourceWorkspaceId: owner?.workspaceId ?? null,
-            sourceTitle: sourceTitleOf(sessionId),
           }
         }
 
         const onDragOver = (event) => {
-          const over = targetUnder(event)
+          const current = dragRef.current
+          if (current === null) return
+          const over = workspaceUnder(event, current)
           if (over === null) {
             if (overRef.current !== null) {
               overRef.current = null
@@ -357,11 +226,9 @@ window.__ModuleLoader__.load({
           }
           event.preventDefault()
           event.stopPropagation()
-          if (event.dataTransfer !== null) {
-            event.dataTransfer.dropEffect = over.kind === 'handoff' ? 'copy' : 'move'
-          }
+          if (event.dataTransfer !== null) event.dataTransfer.dropEffect = 'move'
           const previous = overRef.current
-          const same = previous !== null && previous.kind === over.kind && previous.sessionId === over.sessionId && previous.workspaceId === over.workspaceId && previous.element === over.element
+          const same = previous !== null && previous.workspaceId === over.workspaceId
           if (!same) {
             overRef.current = over
             markOver(over)
@@ -371,16 +238,15 @@ window.__ModuleLoader__.load({
         const onDrop = (event) => {
           const current = dragRef.current
           if (current === null) return
-          const over = targetUnder(event)
+          const over = workspaceUnder(event, current)
           if (over === null) return
           event.preventDefault()
           event.stopPropagation()
-          // Claim the drop as a copy so the row's native dragend does not
+          // Claim the drop as a move so the row's native dragend does not
           // commit a stale within-workspace reorder after this cross-workspace move.
-          if (event.dataTransfer !== null) event.dataTransfer.dropEffect = 'copy'
+          if (event.dataTransfer !== null) event.dataTransfer.dropEffect = 'move'
           resetDrag()
-          if (over.kind === 'handoff') handoffTo(current.sessionId, over.sessionId, current.sourceTitle)
-          else moveTo(current.sessionId, over.workspaceId)
+          moveTo(current.sessionId, over.workspaceId)
         }
 
         const onDragEnd = () => {
@@ -406,7 +272,7 @@ window.__ModuleLoader__.load({
           document.removeEventListener('dragleave', onDragLeave)
           resetDrag()
         }
-      }, [ctx, handoffTo, moveTo])
+      }, [ctx, moveTo])
 
       const toast =
         note === null
@@ -427,7 +293,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'workspaces', 'sessions', 'locale'],
+      inject: ['slots', 'workspaces', 'locale'],
       apply(ctx) {
         hostContext = ctx
         ctx.slots.inject('shell.overlay', () =>
