@@ -1,56 +1,71 @@
-# DSH Transpose Plugin
+# 会话搬家 · dsh-session-mover
 
-把一段对话从一个工作区拖到另一个工作区，历史一起带走。DeepSeek Harness 的原生侧栏只支持工作区内排序，跨工作区没有入口。
+把侧栏里的对话直接拖到另一个工作区行上松手，这段对话就归到那个工作区，完整历史一并保留。
 
-包名 `@yg/dsh-session-mover`，作为 DSH 插件（Cordis bundle）安装。
+DSH 的侧栏原本只允许在工作区内调整顺序。这个插件补上跨工作区移动的入口，同一工作区内的排序手势保持原样。
 
-## 用法
+- 包名 `@yg/dsh-session-mover`，bundle 条目 id `yg-session-mover`
+- 适配 DSH `0.4.0-rc.1` 及以上
+- 接口 `POST /yg-session-mover/api/{move,peek}`
+- 许可 MIT
 
-侧栏会话行上有两种拖拽，按发生顺序分流：
+## 两种拖拽
 
-- **直接拖** → 原生排序。按住后鼠标一动就走浏览器自己的 HTML5 拖放，和没装插件时一样，会话在工作区内换位置。
-- **按住不动 220ms 再拖** → 跨工作区搬家。长按成立后才接管这次手势，右侧浮出目标工作区列表，继续拖动并松手即完成搬迁。按 Esc 取消。
+| 操作 | 结果 |
+| --- | --- |
+| 在工作区内拖动会话 | 原生排序，和没装插件时一样，会话在工作区内换位置 |
+| 把会话拖到另一个真实工作区行上松手 | 会话移入该工作区，侧栏随即刷新 |
 
-判定细节：按住不动 220ms 才算长按；这段时间内位移超过 12px 就判定为普通拖动，交回原生排序。
+直接拖即可，不需要长按。拖动时目标工作区行会高亮；松手后底部提示「已移动到 <工作区名>」，侧栏随即刷新。拖回原工作区或放在空白处不会产生移动。
 
-拖起后有两种投放目标：右侧浮层的卡片，或侧栏里的工作区行。成功后底部提示「已移动到 <工作区名>」，侧栏立刻刷新。只有一个工作区时不显示浮层。
+## 它改了什么
 
-## 原理
+DSH 0.4 用 workspace registry 记录会话归属。插件只做两步：
 
-一段对话属于哪个工作区，由会话日志头部的 `cwd` 决定。移动一次要改三处，缺一处会话就会失联：
+1. 从原工作区 `detachSession(sessionId)`；
+2. 向目标工作区 `attachSession(sessionId)`。
 
-1. 把 `<sessions>/<旧 project 目录>/<id>/session.vN.jsonl.zstd` 搬到目标工作区对应的目录；
-2. 重写日志首帧里的 `cwd`。只有首帧是 header，后面每一帧都是原始事件字节，直接拼接，不重新压缩；
-3. 在 workspace registry 里把会话从旧工作区摘掉、挂到新工作区，并同步 registry 的 cwd 索引。
+插件不直接读写 `workspace.json`，也不改动会话日志、日志里的 `cwd` 或 `.dsh/sessions` 目录。registry 会按自己的持久化方式更新工作区归属。已经打开过的 live 会话也能直接移动，不需要重启。
 
-任何一步失败都会把日志搬回原处、把归属还原（包括把会话挂回原工作区，避免变成游离状态），接口返回 `attach-rejected` 并附回滚结果。
-
-## 已知限制
-
-**当前打开的会话，header 在内存里是冻结的。** 文件、目录、工作区归属都会被正确搬走，侧栏刷新后也会显示在新工作区下；但这个进程里该会话记录的工作目录仍是旧值，直到重启 DSH 才切换。接口返回值里的 `liveHeader: "frozen"` 就是这件事。
-
-没在当前进程打开过的会话不受影响，文件和 `cwd` 完全一致。
+如果第 2 步失败，插件会把会话重新挂回原工作区，并返回 `attach-rejected` 和回滚结果。
 
 ## 安装
 
-`package.json` 的 `name` 是 `@yg/dsh-session-mover`，`cordis.patch.yml` 插入的条目 id 是 `yg-session-mover`。
+把本目录交给 `plugin_manager`：
 
-在 DSH 里让 `plugin_manager` 执行 `install_bundle`，target 指向本目录即可。安装后：
+```
+plugin_manager { action: "install_bundle", target: "<插件目录的绝对路径>" }
+```
 
-- 宿主半提供 `POST /yg-session-mover/api/move`（参数 `{ sessionId, targetWorkspaceId }`）与 `/api/peek`；
-- 客户端半注册 `shell.overlay` 上的浮层；
-- 每次调用追加一行到 `~/.dsh/yg-session-mover.log`。
+安装后在 DSH 里重新加载插件或重新打开 DSH。
 
-改完客户端半必须让页面重新加载：桌面版没有刷新菜单，关掉窗口重新打开才会拉到新的 `__DSH_BOOT__` 图。
+## 接口
 
-## 自检
+`POST /yg-session-mover/api/move`
 
-`verify.js` 复制一份真实日志到临时目录，跑一遍搬迁、回滚、帧完整性、重复 id 拒绝，不碰真实数据。
+```json
+{ "sessionId": "session-…", "targetWorkspaceId": "…" }
+```
+
+成功返回 `{ ok: true, moved: true, from: {…}, to: {…} }`。会话已在目标工作区时返回 `{ ok: true, moved: false, reason: "already-there", workspace: {…} }`。
+
+`POST /yg-session-mover/api/peek`
+
+```json
+{ "sessionId": "session-…" }
+```
+
+返回该会话当前所属的工作区。接口挂载为需要认证的 Web 路由。
+
+## 离线自检
+
+`verify.js` 用内存里的模拟 registry 检查移动、同区不重复移动、失败回滚和参数校验：
 
 ```powershell
 node verify.js
 ```
 
-## 许可证
+## 环境
 
-MIT，见 [LICENSE](LICENSE)。
+- DSH 桌面版或 Web 版 `>= 0.4.0-rc.1`，需带 `workspaceRegistry`、`webServer` 服务
+- Node.js >= 20

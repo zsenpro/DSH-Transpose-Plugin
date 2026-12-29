@@ -1,24 +1,10 @@
 /**
- * Offline proof for the move path: copies one real session folder into a
- * throwaway sessions root, relocates it to another project directory, checks the
- * bytes and the header, then rolls it back. Nothing under the live `.dsh` home
- * is touched.
+ * Offline proof for the workspace-membership move path. Uses an in-memory
+ * registry shaped like DSH's Workspace / WorkspaceRegistry faces. Nothing under
+ * the live `.dsh` home is touched.
  */
 
-import { cp, mkdir, readFile, readdir, rm, stat } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
-import { constants, zstdCompressSync, zstdDecompressSync } from 'node:zlib'
-
-const { encodeSegment, projectKey, sessionDir, scanZstdFrames, readHeaderFrom, relocateLog, rollbackLog, findStoredLog } =
-  await import('./index.js').then((module) => module.internals)
-
-const LIVE_ROOT = process.env.DSH_HOME === undefined
-  ? join(homedir(), '.dsh', 'sessions')
-  : join(process.env.DSH_HOME, 'sessions')
-const WORK = join(process.cwd(), '.tmp-mover-test')
-const ROOT = join(WORK, 'sessions')
-const TARGET_CWD = join(WORK, 'target-workspace')
+import { moveSession, peekSession } from './index.js'
 
 const checks = []
 function check(name, condition, detail) {
@@ -26,130 +12,79 @@ function check(name, condition, detail) {
   console.log(`${condition === true ? 'PASS' : 'FAIL'}  ${name}${detail === undefined ? '' : `  — ${detail}`}`)
 }
 
+function createWorkspace(id, title, sessionIds = []) {
+  const workspace = {
+    id,
+    title,
+    defaultEnvironmentId: `env-${id}`,
+    sessionIds: [...sessionIds],
+    async attachSession(sessionId) {
+      if (!this.sessionIds.includes(sessionId)) this.sessionIds.unshift(sessionId)
+    },
+    async detachSession(sessionId) {
+      this.sessionIds = this.sessionIds.filter((candidate) => candidate !== sessionId)
+    },
+  }
+  return workspace
+}
+
+function createRegistry(workspaces) {
+  return {
+    get: (id) => workspaces.find((workspace) => workspace.id === id),
+    list: () => [...workspaces],
+    resolveBySession: (sessionId) => workspaces.find((workspace) => workspace.sessionIds.includes(sessionId)),
+  }
+}
+
 async function main() {
-  await rm(WORK, { recursive: true, force: true })
-  await mkdir(ROOT, { recursive: true })
+  const alpha = await createWorkspace('alpha', 'Alpha', ['s1', 's2'])
+  const beta = await createWorkspace('beta', 'Beta', ['s3'])
+  const registry = createRegistry([alpha, beta])
+  const ctx = { workspaceRegistry: registry }
 
-  const picked = await pickSmallestSession()
-  if (picked === undefined) {
-    console.log(`no session log found under ${LIVE_ROOT}`)
-    process.exitCode = 1
-    return
+  const beforeAlpha = [...alpha.sessionIds]
+  const beforeBeta = [...beta.sessionIds]
+  const result = await moveSession(ctx, { sessionId: 's1', targetWorkspaceId: 'beta' })
+  check('move reports success', result.ok === true && result.moved === true, JSON.stringify(result))
+  check('source workspace loses the session', !alpha.sessionIds.includes('s1'))
+  check('source workspace keeps remaining order', alpha.sessionIds.join(',') === 's2')
+  check('target workspace receives the session first', beta.sessionIds[0] === 's1', beta.sessionIds.join(','))
+  check('target workspace keeps existing sessions', beta.sessionIds.includes('s3'))
+  check('result carries both workspaces', result.from?.workspaceId === 'alpha' && result.to?.workspaceId === 'beta')
+
+  const again = await moveSession(ctx, { sessionId: 's1', targetWorkspaceId: 'beta' })
+  check('moving to the same workspace is a no-op', again.ok === true && again.moved === false && again.reason === 'already-there', JSON.stringify(again))
+  check('same-workspace no-op preserves order', beta.sessionIds[0] === 's1' && alpha.sessionIds.join(',') === 's2')
+
+  const peeked = peekSession(ctx, { sessionId: 's1' })
+  check('peek resolves current owner', peeked.ok === true && peeked.workspace?.workspaceId === 'beta', JSON.stringify(peeked))
+
+  // Failure path: target attach throws after detach; owner must be restored.
+  const gamma = createWorkspace('gamma', 'Gamma', ['s9'])
+  gamma.attachSession = async () => {
+    throw new Error('attach refused by target')
   }
-  const sourceProject = picked.project
-  console.log(`source session: ${picked.id} (${picked.file}, ${picked.size} bytes)\n`)
+  const delta = createWorkspace('delta', 'Delta', ['s8'])
+  const failingRegistry = createRegistry([delta, gamma])
+  const failingCtx = { workspaceRegistry: failingRegistry }
+  const failed = await moveSession(failingCtx, { sessionId: 's8', targetWorkspaceId: 'gamma' })
+  check('attach failure is reported', failed.ok === false && failed.error?.code === 'attach-rejected', JSON.stringify(failed))
+  check('rollback restores the original owner membership', delta.sessionIds.join(',') === 's8')
+  check('failed target stays unchanged', gamma.sessionIds.join(',') === 's9')
 
-  const staged = join(ROOT, sourceProject, picked.id)
-  await mkdir(join(ROOT, sourceProject), { recursive: true })
-  await cp(join(LIVE_ROOT, sourceProject, picked.id), staged, { recursive: true })
+  // Validation paths.
+  const missing = await moveSession(ctx, { sessionId: 's1' })
+  check('missing target is rejected', missing.ok === false && missing.error?.code === 'bad-request')
+  const unknown = await moveSession(ctx, { sessionId: 's1', targetWorkspaceId: 'nope' })
+  check('unknown target is rejected', unknown.ok === false && unknown.error?.code === 'unknown-workspace')
 
-  const before = await readFile(join(staged, picked.file))
-  const beforeScan = scanZstdFrames(before)
-  const beforeHeader = await readHeaderFrom(join(staged, picked.file))
-  console.log(`before: ${before.length} bytes, ${beforeScan.frames.length} frames, cwd=${beforeHeader.cwd}\n`)
+  // Order within the source workspace is untouched by the move path.
+  check('source order was only filtered, never sorted', alpha.sessionIds.join(',') === beforeAlpha.filter((id) => id !== 's1').join(','))
+  check('target order was prepended, not sorted', beta.sessionIds.join(',') === ['s1', ...beforeBeta].join(','))
 
-  check('frame scan covers the whole file', beforeScan.frames.at(-1).end === before.length)
-
-  const located = await findStoredLog(ROOT, picked.id)
-  check('finds the staged log', located.path === join(staged, picked.file), located.path)
-
-  const relocated = await relocateLog(ROOT, picked.id, TARGET_CWD)
-  const expectedDir = sessionDir(ROOT, TARGET_CWD, picked.id)
-  check('moves into the target project folder', relocated.to === join(expectedDir, picked.file), relocated.to)
-  check('target folder name matches the store convention', expectedDir.endsWith(join(projectKey(TARGET_CWD), encodeSegment(picked.id))), expectedDir)
-  check('old folder is gone', await dirExists(staged) === false)
-
-  const after = await readFile(relocated.to)
-  const afterScan = scanZstdFrames(after)
-  const afterHeader = await readHeaderFrom(relocated.to)
-
-  check('rewrites the header cwd', afterHeader.cwd === TARGET_CWD, `cwd=${afterHeader.cwd}`)
-  check('keeps the session id', afterHeader.id === beforeHeader.id, afterHeader.id)
-  check('keeps the format version', afterHeader.version === beforeHeader.version, `v${afterHeader.version}`)
-  check('keeps the same event-row count in the first frame index', afterScan.frames.length === beforeScan.frames.length,
-    `${beforeScan.frames.length} → ${afterScan.frames.length}`)
-  check('keeps every byte after the first frame', bufferEquals(
-    after.subarray(afterScan.frames[0].end),
-    before.subarray(beforeScan.frames[0].end),
-  ))
-
-  const beforeRows = decompressRows(before)
-  const afterRows = decompressRows(after)
-  check('whole file still decompresses', afterRows.length > 0, `${afterRows.length} lines`)
-  check('row count unchanged', afterRows.length === beforeRows.length, `${beforeRows.length} → ${afterRows.length}`)
-  check('first row is the rewritten header', JSON.parse(afterRows[0]).cwd === TARGET_CWD)
-  check('event rows unchanged', afterRows.slice(1).join('\n') === beforeRows.slice(1).join('\n'))
-
-  const again = await findStoredLog(ROOT, picked.id)
-  check('the store resolves it in exactly one place', again.path === relocated.to, again.path)
-
-  const duplicate = join(ROOT, '--D-ELSEWHERE--', encodeSegment(picked.id))
-  await mkdir(duplicate, { recursive: true })
-  await cp(relocated.to, join(duplicate, picked.file))
-  const error = await findStoredLog(ROOT, picked.id).then(() => undefined, (caught) => caught)
-  check('refuses an ambiguous session id', error?.code === 'log-ambiguous', error?.message)
-  await rm(join(ROOT, '--D-ELSEWHERE--'), { recursive: true, force: true })
-
-  const rolled = await rollbackLog(relocated)
-  check('rolls back', rolled.ok === true, JSON.stringify(rolled))
-  const restored = await readFile(join(staged, picked.file))
-  const restoredHeader = await readHeaderFrom(join(staged, picked.file))
-  check('rollback restores the original cwd', restoredHeader.cwd === beforeHeader.cwd, restoredHeader.cwd)
-  check(
-    'rollback restores the original rows',
-    decompressRows(restored).join('\n') === decompressRows(before).join('\n'),
-    `${restored.length} vs ${before.length} bytes (header frame recompresses at a different length)`,
-  )
-
-  const compressRoundTrip = zstdCompressSync(Buffer.from('{"type":"session"}\n', 'utf8'), {
-    params: { [constants.ZSTD_c_checksumFlag]: 1 },
-  })
-  check('checksum-flagged compression round-trips', zstdDecompressSync(compressRoundTrip).toString('utf8') === '{"type":"session"}\n')
-
-  const failed = checks.filter((entry) => entry.ok !== true)
-  console.log(`\n${checks.length - failed.length}/${checks.length} checks passed`)
-  await rm(WORK, { recursive: true, force: true })
-  if (failed.length > 0) process.exitCode = 1
-}
-
-async function pickSmallestSession() {
-  let best
-  const projects = await readdir(LIVE_ROOT, { withFileTypes: true }).catch(() => [])
-  for (const project of projects) {
-    if (!project.isDirectory()) continue
-    const projectDir = join(LIVE_ROOT, project.name)
-    const sessions = await readdir(projectDir, { withFileTypes: true }).catch(() => [])
-    for (const session of sessions) {
-      if (!session.isDirectory()) continue
-      const sessionDirPath = join(projectDir, session.name)
-      const files = await readdir(sessionDirPath, { withFileTypes: true }).catch(() => [])
-      const log = files.find((file) => file.isFile() && file.name.endsWith('.jsonl.zstd'))
-      if (log === undefined) continue
-      const size = (await stat(join(sessionDirPath, log.name)).catch(() => undefined))?.size
-      if (size === undefined) continue
-      if (best === undefined || size < best.size) {
-        best = { project: project.name, id: session.name, file: log.name, size }
-      }
-    }
-  }
-  return best
-}
-
-function decompressRows(buffer) {
-  const text = zstdDecompressSync(buffer).toString('utf8')
-  return text.split('\n').filter((line) => line.trim() !== '')
-}
-
-function bufferEquals(left, right) {
-  return left.length === right.length && left.equals(right)
-}
-
-async function dirExists(path) {
-  try {
-    return (await stat(path)).isDirectory()
-  } catch {
-    return false
-  }
+  const failedChecks = checks.filter((entry) => entry.ok !== true)
+  console.log(`\n${checks.length - failedChecks.length}/${checks.length} checks passed`)
+  if (failedChecks.length > 0) process.exitCode = 1
 }
 
 await main()
