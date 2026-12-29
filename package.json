@@ -1,9 +1,9 @@
 {
   "name": "@yg/dsh-session-mover",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "type": "module",
-  "description": "Drag a conversation directly onto another workspace row; reordering inside a workspace is untouched.",
+  "description": "Drag a conversation onto any part of another workspace to move it, or onto the current conversation to append a handoff summary to the draft.",
   "license": "MIT",
   "author": "YG",
   "homepage": "https://github.com/zsenpro/DSH-Transpose-Plugin",
